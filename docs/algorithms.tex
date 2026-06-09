@@ -1,0 +1,133 @@
+\documentclass[11pt]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{algorithm}
+\usepackage{algpseudocodex}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\argmax}{\operatorname*{arg\,max}}
+\newcommand{\argmin}{\operatorname*{arg\,min}}
+\newcommand{\norm}[1]{\lVert #1 \rVert}
+
+\title{\bfseries blockwise-kmeans: algorithms}
+\author{Pseudocode for \texttt{src/blockwise\_kmeans/core.py}}
+\date{}
+
+\begin{document}
+\maketitle
+
+\noindent
+Blocked BLAS-GEMM $k$-means with a $k$-scaled \emph{sampled fit} and an
+\emph{exact, blocked assignment}, designed to scale to $n \sim 10^6$ rows and
+$k$ up to ${\sim}10^3$ within a bounded RAM budget. Euclidean only. All
+randomness flows from a single seeded generator; \texttt{argmax} ties break to
+the lowest index.
+
+\paragraph{The GEMM identity.}
+For a point $x$ and centre $c$,
+\[
+  \norm{x-c}^2 = \norm{x}^2 + \norm{c}^2 - 2\,x\!\cdot\! c^{\!\top},
+\]
+so $\norm{x}^2$ is constant across centres and
+\[
+  \argmin_{c}\;\norm{x-c}^2
+  \;=\;
+  \argmax_{c}\;\bigl(x\!\cdot\! c^{\!\top} - \tfrac{1}{2}\norm{c}^2\bigr).
+\]
+Both assignment and $k$-means\texttt{++} distances therefore reduce to a single
+matrix product (the multithreaded BLAS hot path) plus cheap reductions.
+
+\paragraph{Constants.}
+$\textsc{Iters}=25$, $\textsc{Tol}=10^{-4}$ (Frobenius shift),
+$\textsc{Ppc}=64$ (points/centre), $\textsc{Cap}=10^5$ (max fit subsample),
+$\textsc{Budget}=128\,\text{MiB}$ (cap on the score block).
+
+\begin{algorithm}[h]
+\caption{$\textsc{AssignBlocked}(X, C)$ — exact nearest centre, bounded RAM}
+\begin{algorithmic}[1]
+\Require $X \in \R^{n \times d}$ (rows), $C \in \R^{k \times d}$ (centres)
+\Ensure $\ell \in \{0,\dots,k-1\}^{n}$, the nearest centre per row
+\State $h_j \gets \tfrac{1}{2}\norm{C_j}^2$ \Comment{half squared centre norms, $j=1\dots k$}
+\State $b \gets \min\!\bigl(65536,\; \max(4096,\; \lfloor \textsc{Budget}/(4k) \rfloor)\bigr)$ \Comment{block keeps $(b\times k)$ score in cache}
+\For{$i \gets 0,\; b,\; 2b,\; \dots,\; n-1$}
+  \State $X_b \gets X[i : i+b]$
+  \State $S \gets X_b\, C^{\!\top} - h$ \Comment{$(b\times k)$ GEMM; subtract $h$ across rows}
+  \State $\ell[i : i+b] \gets \argmax_{j} S[\,\cdot\,, j]$ \Comment{ties $\to$ lowest $j$}
+\EndFor
+\State \Return $\ell$
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[h]
+\caption{$\textsc{KMeansPlusPlusInit}(X, k, \textsc{rng})$ — $k$-means\texttt{++} seeding}
+\begin{algorithmic}[1]
+\Require $X \in \R^{n\times d}$, centre count $k$, generator $\textsc{rng}$
+\Ensure $C \in \R^{k\times d}$
+\State $q_i \gets \norm{X_i}^2$ for all $i$
+\State $C_0 \gets X_r$, \quad $r \sim \mathcal{U}\{0,\dots,n-1\}$
+\State $D_i \gets \max\!\bigl(q_i + \norm{C_0}^2 - 2\,X_i\!\cdot\! C_0,\; 0\bigr)$ \Comment{$D_i = \min_c \norm{X_i-c}^2$ so far}
+\For{$t \gets 1$ \textbf{to} $k-1$}
+  \If{$\sum_i D_i \le 0$} \Comment{all points coincide with a chosen centre}
+    \State $C_t \gets X_r$, \quad $r \sim \mathcal{U}\{0,\dots,n-1\}$
+  \Else
+    \State sample $j$ with $\Pr(j) = D_j / \sum_i D_i$; \quad $C_t \gets X_j$
+  \EndIf
+  \State $d_i \gets \max\!\bigl(q_i + \norm{C_t}^2 - 2\,X_i\!\cdot\! C_t,\; 0\bigr)$
+  \State $D_i \gets \min(D_i,\, d_i)$ for all $i$
+\EndFor
+\State \Return $C$
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[h]
+\caption{$\textsc{Lloyd}(X, C, \textsc{rng}, T)$ — refinement on the subsample}
+\begin{algorithmic}[1]
+\Require subsample $X \in \R^{n\times d}$, initial centres $C \in \R^{k\times d}$, iterations $T$
+\Ensure refined $C$
+\For{$t \gets 1$ \textbf{to} $T$}
+  \State $\ell \gets \textsc{AssignBlocked}(X, C)$
+  \State $O \gets$ one-hot$(\ell) \in \{0,1\}^{n\times k}$;\quad $m_j \gets \sum_i O_{ij}$ \Comment{cluster sizes}
+  \State $C'_j \gets \dfrac{(O^{\!\top} X)_j}{m_j}$ for each $j$ with $m_j > 0$ \Comment{cluster means via one matmul}
+  \State for each empty cluster ($m_j = 0$): $C'_j \gets X_r$, $r$ sampled w/o replacement \Comment{reseed}
+  \State $\delta \gets \norm{C' - C}_F$;\quad $C \gets C'$
+  \If{$\delta < \textsc{Tol}$} \textbf{break} \EndIf
+\EndFor
+\State \Return $C$
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[h]
+\caption{$\textsc{KMeansFit}(X, k;\ \text{seed}, \textsc{Ppc}, \textsc{Cap}, T)$ — sampled fit}
+\begin{algorithmic}[1]
+\Require $X \in \R^{n\times d}$, requested centres $k$
+\Ensure centres $C \in \R^{k_{\text{eff}} \times d}$
+\State $k_{\text{eff}} \gets \min(k, n)$;\quad $\textsc{rng} \gets \textsc{Generator}(\text{seed})$
+\State $\tau \gets \min\!\bigl(n,\; \textsc{Cap},\; \max(\textsc{Ppc}\cdot k_{\text{eff}},\; 2000)\bigr)$ \Comment{$k$-scaled subsample size}
+\If{$\tau \ge n$} \quad $X_{\text{fit}} \gets X$
+\Else \quad $X_{\text{fit}} \gets$ $\tau$ rows of $X$ sampled without replacement
+\EndIf
+\State $C \gets \textsc{KMeansPlusPlusInit}(X_{\text{fit}}, k_{\text{eff}}, \textsc{rng})$
+\State $C \gets \textsc{Lloyd}(X_{\text{fit}}, C, \textsc{rng}, T)$
+\State \Return $C$ \Comment{fit cost is $O(\tau k d)$, independent of $n$}
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[h]
+\caption{$\textsc{QuantizeTileLarge}(\text{tile}, k;\ \dots)$ — fit on a subsample, assign all}
+\begin{algorithmic}[1]
+\Require tile $\in \R^{H\times W\times d}$, requested centres $k$
+\Ensure centres $C \in \R^{k_{\text{eff}}\times d}$, index map $I \in \{0,\dots,k_{\text{eff}}-1\}^{H\times W}$
+\State $X \gets \textsc{reshape}(\text{tile},\; (H\cdot W,\; d))$
+\State $C \gets \textsc{KMeansFit}(X, k; \dots)$
+\State $\ell \gets \textsc{AssignBlocked}(X, C)$ \Comment{exact over every row}
+\State \Return $C,\; \textsc{reshape}(\ell,\; (H, W))$
+\end{algorithmic}
+\end{algorithm}
+
+\end{document}

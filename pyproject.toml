@@ -18,6 +18,9 @@ dev = ["pytest>=8", "mypy>=1.10", "ruff>=0.5"]
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+blockwise_kmeans = ["py.typed"]
+
 [tool.ruff]
 line-length = 100
 target-version = "py312"

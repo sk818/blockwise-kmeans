@@ -16,7 +16,7 @@ score matrix stays cache-resident.
 ## Install
 
 ```bash
-pip install blockwise-kmeans          # once published
+pip install git+https://github.com/sk818/blockwise-kmeans
 # or, local editable:
 uv pip install -e /path/to/blockwise-kmeans
 ```
