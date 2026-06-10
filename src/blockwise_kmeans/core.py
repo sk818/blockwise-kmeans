@@ -12,8 +12,8 @@ deliberate choices:
   but with no per-point Python work beyond the unavoidable k-step loop.
 - **BLAS-GEMM distance.** ``||x-c||^2 = ||x||^2 + ||c||^2 - 2 x.c^T``; the hot path
   is the multithreaded ``x @ c.T`` matmul. The full *assignment* is blocked so the
-  ``(block, k)`` score matrix stays cache-resident and its peak RAM is bounded
-  (~128 MB) regardless of tile area or k. The *fit* peak is instead set by the
+  ``(block, k)`` score matrix's peak RAM is bounded (~128 MiB -- a RAM cap, not a
+  cache-size argument) regardless of tile area or k. The *fit* peak is instead set by the
   one-hot update matrix (n_sample x k); measured ~0.2/0.4/0.7/1.7 GB and
   ~0.3/1.1/4.8/11.3 s/tile (fit+assign) at k=256/512/1024/2048 on a 512x512x128
   tile. k=2048 is the cost corner.
@@ -31,10 +31,17 @@ import numpy as np
 import numpy.typing as npt
 
 _DEFAULT_ITERS = 25
-_CONVERGE_TOL = 1e-4  # frobenius shift of the centre matrix to stop early.
+# Absolute Frobenius shift ||C'-C||_F (summed over all k*d entries, in the
+# embeddings' native units) below which Lloyd stops early. NOT normalised by
+# k, d, or scale, so it tightens as k*d grows: at large k it rarely fires before
+# _DEFAULT_ITERS; at small k it may. Kept absolute for bit-reproducibility; an
+# empty-cluster reseed can also spike the shift and suppress a valid early break.
+_CONVERGE_TOL = 1e-4
 _POINTS_PER_CENTER = 64  # subsample target = this * k (capped by _SAMPLE_CAP).
 _SAMPLE_CAP = 100_000
-_SCORE_BUDGET_BYTES = 128 * 1024 * 1024  # cap on the (block, k) score matrix.
+# 134_217_728 BYTES (128 MiB): RAM cap on the (block, k) float32 score matrix
+# (4*block*k bytes), so block = budget // (4*k). MUST be in bytes.
+_SCORE_BUDGET_BYTES = 128 * 1024 * 1024
 
 
 def _sq_norms(a: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
@@ -55,6 +62,12 @@ def assign_blocked(
 
     ``argmin_c ||x-c||^2 == argmax_c (x.c - 0.5||c||^2)`` (the ``||x||^2`` term is
     constant per row), so each block is one ``xb @ centers.T`` matmul + argmax.
+
+    Exact in exact arithmetic. In float32 the expansion subtracts two large
+    quantities (``x.c`` and ``0.5||c||^2``), so cancellation can flip a *near-tied*
+    assignment for off-origin / anisotropic data; accumulate in float64 or
+    mean-centre first if unqualified exactness matters (the same trade-off
+    scikit-learn's ``euclidean_distances`` documents).
     """
     n = x.shape[0]
     out = np.empty(n, dtype=np.int32)

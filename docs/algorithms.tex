@@ -44,17 +44,32 @@ Both assignment and $k$-means\texttt{++} distances therefore reduce to a single
 matrix product (the multithreaded BLAS hot path) plus cheap reductions.
 
 \paragraph{Constants.}
-$\textsc{Iters}=25$, $\textsc{Tol}=10^{-4}$ (Frobenius shift),
+$\textsc{Iters}=25$, $\textsc{Tol}=10^{-4}$ (absolute Frobenius shift; see notes),
 $\textsc{Ppc}=64$ (points/centre), $\textsc{Cap}=10^5$ (max fit subsample),
-$\textsc{Budget}=128\,\text{MiB}$ (cap on the score block).
+$\textsc{Budget}=128\cdot 2^{20}=134{,}217{,}728$ \emph{bytes} (RAM cap on the score
+block; the formula needs $\textsc{Budget}$ in bytes or the block pins to its floor).
+
+\paragraph{Numerical notes.}
+\emph{Precision.} \textsc{AssignBlocked} is exact in exact arithmetic, but the
+identity $\norm{x-c}^2 = \norm{x}^2 + \norm{c}^2 - 2\,x\!\cdot\!c^{\!\top}$ subtracts
+two sizeable quantities; in float32, for off-origin / anisotropic data, cancellation
+can flip a \emph{near-tied} assignment. Accumulate the score in float64 (or
+mean-centre $X$ first) if unqualified exactness is required---the same trade-off
+\texttt{scikit-learn}'s \texttt{euclidean\_distances} documents.
+\emph{Convergence.} $\textsc{Tol}$ is an \emph{absolute} threshold on $\norm{C'-C}_F$
+summed over all $k\cdot d$ entries in the embeddings' native units; it is not
+normalised, so it tightens as $k\cdot d$ grows (at $k_2{=}256, d{=}128$ the early
+break essentially never fires before $\textsc{Iters}$; at a small $k_1$ it may). An
+empty-cluster reseed can also spike $\norm{C'-C}_F$ and suppress an otherwise-valid
+early break.
 
 \begin{algorithm}[h]
-\caption{$\textsc{AssignBlocked}(X, C)$ — exact nearest centre, bounded RAM}
+\caption{$\textsc{AssignBlocked}(X, C)$ — nearest centre (float32), bounded RAM}
 \begin{algorithmic}[1]
 \Require $X \in \R^{n \times d}$ (rows), $C \in \R^{k \times d}$ (centres)
 \Ensure $\ell \in \{0,\dots,k-1\}^{n}$, the nearest centre per row
 \State $h_j \gets \tfrac{1}{2}\norm{C_j}^2$ \Comment{half squared centre norms, $j=1\dots k$}
-\State $b \gets \min\!\bigl(65536,\; \max(4096,\; \lfloor \textsc{Budget}/(4k) \rfloor)\bigr)$ \Comment{block keeps $(b\times k)$ score in cache}
+\State $b \gets \min\!\bigl(65536,\; \max(4096,\; \lfloor \textsc{Budget}/(4k) \rfloor)\bigr)$ \Comment{RAM-bound the $(b\times k)$ float32 score}
 \For{$i \gets 0,\; b,\; 2b,\; \dots,\; n-1$}
   \State $X_b \gets X[i : i+b]$
   \State $S \gets X_b\, C^{\!\top} - h$ \Comment{$(b\times k)$ GEMM; subtract $h$ across rows}
@@ -95,7 +110,7 @@ $\textsc{Budget}=128\,\text{MiB}$ (cap on the score block).
   \State $O \gets$ one-hot$(\ell) \in \{0,1\}^{n\times k}$;\quad $m_j \gets \sum_i O_{ij}$ \Comment{cluster sizes}
   \State $C'_j \gets \dfrac{(O^{\!\top} X)_j}{m_j}$ for each $j$ with $m_j > 0$ \Comment{cluster means via one matmul}
   \State for each empty cluster ($m_j = 0$): $C'_j \gets X_r$, $r$ sampled w/o replacement \Comment{reseed}
-  \State $\delta \gets \norm{C' - C}_F$;\quad $C \gets C'$
+  \State $\delta \gets \norm{C' - C}_F$;\quad $C \gets C'$ \Comment{absolute, un-normalised (see Numerical notes)}
   \If{$\delta < \textsc{Tol}$} \textbf{break} \EndIf
 \EndFor
 \State \Return $C$
@@ -119,6 +134,17 @@ $\textsc{Budget}=128\,\text{MiB}$ (cap on the score block).
 \end{algorithm}
 
 \begin{algorithm}[h]
+\caption{$\textsc{Reshape}$ — row-major (C-order) layout map (no data copy)}
+\begin{algorithmic}[1]
+\Statex \textbf{Flatten} a tile $T \in \R^{H\times W\times d}$ to rows $X \in \R^{(H\cdot W)\times d}$:
+\State $X[\,r\,] \gets T[i, j]$ \quad where $r = i\cdot W + j$, \;for $0 \le i < H,\ 0 \le j < W$
+\Statex \textbf{Unflatten} a per-row vector $\ell \in \mathbb{Z}^{H\cdot W}$ to a map $I \in \mathbb{Z}^{H\times W}$:
+\State $I[i, j] \gets \ell[\,r\,]$ \quad where $r = i\cdot W + j$; \;equivalently $r \mapsto (\lfloor r/W \rfloor,\; r \bmod W)$
+\Statex \Comment{a pure index relabeling: the contiguous buffer is unchanged}
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[h]
 \caption{$\textsc{QuantizeTileLarge}(\text{tile}, k;\ \dots)$ — fit on a subsample, assign all}
 \begin{algorithmic}[1]
 \Require tile $\in \R^{H\times W\times d}$, requested centres $k$
@@ -129,5 +155,61 @@ $\textsc{Budget}=128\,\text{MiB}$ (cap on the score block).
 \State \Return $C,\; \textsc{reshape}(\ell,\; (H, W))$
 \end{algorithmic}
 \end{algorithm}
+
+\section*{Application: per-tile residual vector quantization (RVQ)}
+
+The primitives above compose into the two-stage \emph{residual} VQ used to
+compress per-pixel embeddings (the \texttt{tessera-vq} use case). Stage~1
+quantizes each pixel to one of $k_1$ \emph{base} prototypes; stage~2 quantizes the
+leftover \emph{residual} to one of $k_2$ prototypes. A pixel is then represented
+by two small integers $(\iota_1, \iota_2)$ plus two per-tile codebooks, and
+reconstructed as $C_1[\iota_1] + C_2[\iota_2]$.
+
+\begin{algorithm}[h]
+\caption{$\textsc{RvqEncode}(\text{tile}, k_1, k_2;\ \text{seed})$ — compress}
+\begin{algorithmic}[1]
+\Require tile $\in \R^{H\times W\times d}$ (dequantized embeddings), codebook sizes $k_1, k_2$
+\Ensure base codebook $C_1$ + map $I_1$; residual codebook $C_2$ + map $I_2$
+\State $C_1,\; I_1 \gets \textsc{QuantizeTileLarge}(\text{tile},\, k_1;\ \text{seed})$ \Comment{stage 1: base prototypes}
+\State $\text{Res} \gets \text{tile} - C_1[I_1]$ \Comment{per-pixel residual, still $(H\times W\times d)$ since $I_1$ is $(H\times W)$}
+\State $C_2,\; I_2 \gets \textsc{QuantizeTileLarge}(\text{Res},\, k_2;\ \text{seed}+1)$ \Comment{stage 2: residual prototypes}
+\State \Return $C_1,\; I_1,\; C_2,\; I_2$
+\end{algorithmic}
+\end{algorithm}
+
+\noindent\emph{Flat variant.} When the embeddings are already a NaN-masked pixel
+list $X \in \R^{M\times d}$ (the downstream path, with no grid to preserve), the
+same two stages call the primitives directly:
+$C_1 \gets \textsc{KMeansFit}(X, k_1)$, $I_1 \gets \textsc{AssignBlocked}(X, C_1)$,
+$R \gets X - C_1[I_1]$, then likewise for $(C_2, I_2)$ on $R$ — i.e.\
+\textsc{QuantizeTileLarge} with the two \textsc{Reshape}s omitted.
+
+\begin{algorithm}[h]
+\caption{$\textsc{RvqDecode}(C_1, I_1, C_2, I_2)$ — decompress (reconstruct)}
+\begin{algorithmic}[1]
+\Require base codebook $C_1 \in \R^{k_1\times d}$ and map $I_1$; residual codebook $C_2 \in \R^{k_2\times d}$ and map $I_2$
+\Ensure reconstruction $\hat{X} \in \R^{H\times W\times d}$
+\State \Return $C_1[I_1] + C_2[I_2]$ \Comment{exact inverse of the index lookup; lossy only through quantization}
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Serialized byte cost.}
+For storage/serving the codes are packed as follows, giving the compressed
+bytes-per-pixel that make this a \emph{compression} scheme (not just a clustering):
+\begin{itemize}
+  \item \textbf{Codebooks} $C_1, C_2$: quantized to \texttt{int8} by a per-dimension
+  affine map (1 byte per dimension per codeword), amortized to
+  $(k_1 + k_2)\, d / (H\cdot W)$ bytes/pixel.
+  \item \textbf{Base map} $I_1$: a row-major byte plane ($k_1 \le 256 \Rightarrow$
+  1 byte/symbol), then \textbf{gzip/DEFLATE}-compressed — it is spatially smooth, so
+  it shrinks well.
+  \item \textbf{Residual map} $I_2$: a raw byte plane ($k_2 \le 256 \Rightarrow$
+  1 byte/pixel). The residual index is spatially white, so it does not compress —
+  an incompressible floor.
+\end{itemize}
+The total is $\bigl[(k_1+k_2)\,d/(H\cdot W)\bigr] + \lvert\textsc{gzip}(I_1)\rvert + 1$
+bytes/pixel; reconstruction \textsc{RvqDecode} then runs on the \texttt{int8}-decoded
+codebooks. Decompression is exact given the codes; the only loss is the
+quantization in \textsc{RvqEncode} plus the \texttt{int8} codebook rounding.
 
 \end{document}
